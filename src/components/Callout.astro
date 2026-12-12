@@ -5,7 +5,7 @@ interface Props {
   color?: 'red' | 'green' | 'yellow' | 'grey' | string;
 }
 
-const { title = "// CALLOUT", colour, color } = Astro.props;
+const { title = "", colour, color } = Astro.props;
 
 const selectedColour = (colour || color || 'red').toLowerCase();
 
