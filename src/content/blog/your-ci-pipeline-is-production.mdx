@@ -1,0 +1,116 @@
+---
+title: "HashiCorp, Build Runners, and Production Blast Radius"
+description: "Why HashiCorp's HCSEC-2026-64 CI and Terraform Cloud advisories are a blunt reminder that build runners carry production blast radius - and how to add practical guardrails without grinding teams to a halt."
+pubDate: 2026-12-12
+tags: ["cloud-security", "devsecops", "ci-cd", "terraform", "supply-chain", "infrastructure", "architecture"]
+---
+
+import Callout from '../../components/Callout.astro'
+import SideBySideTable from '../../components/SideBySideTable.astro'
+
+Every platform team knows where the real bodies are buried - they just rarely get the mandate to dig them up before an incident forces the issue. You can spend three weeks arguing over private subnets, KMS key policies, and least-privilege IAM roles for your production cluster, only to be told there’s no sprint capacity to replace the wildcard DEPLOY_SECRET sitting in a CI runner variable because the pipeline works and product wants to ship before lunch.
+We tend to treat CI/CD and dependency updates as routine plumbing. YAML goes in, green ticks come out, infrastructure gets built. Nobody gets excited auditing a lock file on a Tuesday afternoon.
+
+Then an advisory like HashiCorp's **HCSEC-2026-64**[^1] lands in your feed during December, and all that invisible plumbing suddenly looks like a single point of failure.
+
+You don't need to play armchair forensics on an active incident to see why it hit a nerve. Between the initial compromise in HashiCorp's CI systems (via hijacked GitHub automation accounts) and the subsequent suspension of Terraform Cloud while they contain unauthorised access in the hosted environment, the episode drags two uncomfortable habits back into the spotlight: treating CI as a second-class environment, and assuming "trusted third party" means "someone else's problem". A risk transferred is not a risk closed.
+## Your Pipeline Has Production Blast Radius
+
+Look at how most organisations divide their cloud estate in their heads versus how an attacker actually looks at it.
+
+<SideBySideTable
+  titleLeft="// HOW WE DRAW THE DIAGRAM"
+  contentLeft="Production is locked inside private VPCs with MFA, change control, and strict IAM boundaries. CI/CD sits off to the side as build tooling that 'just deploys things'."
+  titleRight="// HOW AN ATTACKER SEES IT"
+  contentRight="Production is annoying to hit directly. The CI runner already holds the keys to your Cloud, reads every repo, signs the artefacts, and often nobody is marking its homework."
+/>
+
+If your build runner has permission to run `terraform apply` against production, **your build runner is production**. In fact, it's often *more* dangerous than a single production workload, because a compromised app container usually only talks to one database. A deployment pipeline often holds credentials across staging, production, container registries, and state backends all at once.
+
+Yet compare the hygiene:
+
+* **Production workloads** get immutable images, egress filtering, short-lived IAM roles, anomalous behaviour and access monitoring, and peer review on every config change.
+* **CI/CD and remote runners** quietly accumulate long-lived API keys, unpinned plugins, broad network egress, and stale workspace variables from three migrations ago that nobody dares delete in case the Friday deploy breaks.
+
+When Terraform Cloud had to be suspended to contain the incident, plenty of engineering teams got a sudden, stressful reminder of what happens when your state, your cloud credentials, and your execution plane all sit behind one hosted control plane. 
+
+Even when an incident only affects a small subset of customers directly, plenty of people end up staring at long-lived keys and secrets in state or workspace variables with that familiar sinking feeling - not because anyone thought it was great practice, just because it’s always been done that way and untangling it never made the sprint.
+
+!! If that thought makes your stomach drop a bit, your blast radius is wider than your architecture diagram suggests.
+
+## The Trust Boundaries Outside Your Control
+
+When organisations talk about “third-party risk”, they usually picture a PDF’d vendor security questionnaire sent to a SaaS provider once a year. Often at best they wrap it up in a Vanta or Drata scorecard and call the vendor “vetted”. That’s not to say that isn’t sometimes enough, but when we look at our CI/CD stack - treating a compliance checklist as a substitute for understanding the leverage those tools and dependencies have over your wider estate is not the way to go.   
+
+In modern infrastructure engineering, your actual third-party surface is much messier than that. Every time a workflow runs, you are pulling in code and trust boundaries from half a dozen directions at once.
+
+The subtlety that caught people out around HCSEC-2026-64 is knowing where first-party guarantees stop and third-party territory starts. HashiCorp spent time verifying the integrity of official product releases and HashiCorp-maintained providers - and explicitly noted that third-party and community-contributed providers sit outside that scope[^1].
+
+And even when an upstream vendor's signing keys and official releases hold up (which is why "verified" and "signed" matter), **signatures only verify provenance, not intent or runtime context**. A signed package proves *who* published a thing and that it wasn't tampered with in transit. It does not magically protect you if a maintainer account upstream gets phished and pushes a fresh, validly signed update before anyone spots the compromise.
+
+## Practical Guardrails That Don't Slow Teams to a Crawl
+
+Whenever a big supply-chain or CI scare hits the news, someone in a panic suggests turning every pull request into a 45-minute security committee review. That works for roughly four days before engineers start finding creative ways around it.
+
+People bypass security controls when pipelines are brittle, slow, or crying wolf every twenty minutes. If you make the safe path painful, teams will route around you - usually at 4:50 PM on a Thursday when a product deadline is breathing down their neck. The goal is guardrails that catch genuine drift and limit blast radius without making everyone's week miserable.
+
+Here are some ideas that actually earn their keep:
+
+### 1. Pin Versions and Commit Your Lock Files
+
+Stop letting CI figure out which version of a provider, module, or workflow action it feels like downloading today.
+
+In Terraform, specify tight version constraints and commit `.terraform.lock.hcl` into Git (including hashes for both developer laptops and Linux CI runners). Then make CI enforce it rather than quietly rewriting it:
+
+```bash
+# Fails loudly if the lock file is outdated, or doesn't match checksums
+terraform init -lockfile=readonly
+```
+
+It adds zero runtime latency to your builds, and it guarantees the pipeline isn't executing different code tomorrow than it tested yesterday.
+
+### 2. Ditch Your Long-Lived Static Secrets in CI
+
+If an external CI platform or runner gets compromised (or just goes offline during containment), short-lived credentials are the difference between a bad afternoon and an all-hands incident weekend. Move away from pasting permanent AWS_ACCESS_KEY_ID keys into CI variables and workspace secrets. Use OIDC federation so pipelines assume scoped, temporary IAM roles that expire in minutes, restricted to specific repositories, branches, environments, and hard prod vs. non-prod boundaries.
+
+If a non-prod or PR runner environment only has read-only access during terraform plan and only gets apply permissions on protected main merges - with production isolated behind its own separate role and environment approval - an attacker grabbing a build runner gets much less room to move.   
+
+### 3. Stop Treating State Files as Secure Storage
+Plaintext secrets inside Terraform state and verbose runner logs have a nasty habit of outliving the engineer who put them there, turning a routine state read or log export into a credential dump. I'm a firm believer that credentials should not make it into state files. If you are provisioning tech like AWS Secrets Manager - lifecycle ignore the secret values and overwrite the initially generated one as soon as it's provisioned.
+
+### 4. Pause Blind Auto-Upgrades During Active Advisories
+
+Automated dependency tools like Dependabot and Renovate are great for keeping rot at bay (I've argued before that humans shouldn't be manually babysitting every minor bump[^2]).
+
+Where teams trip up is pairing auto-PR bots with auto-merge on upstream providers, actions, or base images without a cooldown window. During an active security advisory involving an upstream ecosystem, hit pause on automated dependency bumps for those targets, scrutinise any pending PRs instead of clicking merge out of muscle memory, and wait until the vendor clears the dust.
+
+A 48-hour cooldown or a temporary pause on non-critical upgrades costs nothing. I can assure you blindly auto-merging a freshly compromised patch at 3 AM costs considerably more.
+
+### 5. Self-Host Runners and Keep the Keys to Your Castle
+
+Running jobs on shared, vendor-hosted runners is fine for plenty of workloads, right up until an incident forces you to treat every external build host as untrusted. Self-hosting runners inside your own cloud or network boundary keeps execution inside an environment you actually control - and lets you tighten which credentials or identities ever get handed over in the first place.
+
+Just as importantly, owning the runner plane gives you a clean circuit break. When an upstream CI service or third-party integration starts misbehaving or gets hit by an advisory, you can severe the connection without waiting on a vendor status page or a hosted control-plane suspension.
+
+### 6. Audit Aggressively and Effectively
+
+If you got paged tomorrow morning because an upstream SaaS runner or CI integration had a breach notice, would you actually know what ran in your AWS, Azure, or GCP accounts over the last 72 hours?
+
+Make sure your deployment roles tag sessions with clear repo/run metadata, ship cloud audit logs somewhere immutable, and verify you can answer two boring questions quickly: *which role ran what*, and *what would break if we revoked that credential right now?*
+
+### 7. Treat Your Pipeline Like Your Cloud Landing Zone / Platform
+
+Effectively centralising pipeline ownership is really a whole post on its own, so I won't pretend it's a quick fix. The core idea is simple though: expose pre-hardened building blocks to engineers so they can assemble CI/CD quickly without reinventing auth, secrets handling, or removing your SCA/SAST steps. Stop them from accidentally introducing security risk every time they copy-paste a workflow to a new project.
+
+## Protecting the System (and the Humans Running It)
+
+None of this is glamorous work. Nobody gets applause or career credit for quietly pinning commit SHAs, wiring up short-lived OIDC roles, and adding `-lockfile=readonly`. At least not until the day an advisory drops and your blast radius is a fraction of everyone else's.
+
+But good platform security is supposed to be boring. When security controls are noisy, brittle, or getting in the way, engineers either burn out or route around them just to get code out the door. When the boring hygiene is baked into the pipeline by default - pinned dependencies, short-lived OIDC auth, clear trust boundaries, and audit trails you can actually read - everybody sleeps better when a major advisory drops.
+
+We don’t get to pick when the next advisory lands, so we might as well decide now how big the blast radius is inside our own estate when it hits - and whether the team gets to sort it over a brew instead of scrambling at midnight.
+
+---
+
+[^1]: HashiCorp Security Bulletin - [HCSEC-2026-64: Security Update Regarding HashiCorp CI Systems](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems-updated-december-9-2026/78844).
+[^2]: Previous post - [Too Much, Too Fast: The Human Cost of AI-Driven Vulnerability Inflation](/blog/too-much-too-fast-human-cost-of-ai-driven-vuln-inflation/).
